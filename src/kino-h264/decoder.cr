@@ -22,10 +22,17 @@ module Kino::H264
 
     # Hardware decoder state (when `hardware: true` and platform supports avc1).
     @hw_decoder : Kino::HW::VideoDecoder? = nil
+    @zero_copy : Bool = false
     @avcc_config : Bytes? = nil
     @raw_sps : Bytes? = nil
     @raw_pps : Bytes? = nil
     @hw_failed : Bool = false
+
+    def zero_copy=(value : Bool) : Bool
+      @zero_copy = value
+      @hw_decoder.try(&.zero_copy=(value))
+      value
+    end
 
     # Active frame dimensions & reconstruction buffers (coded MB-aligned sizes).
     @mb_w : Int32 = 0
@@ -303,7 +310,9 @@ module Kino::H264
 
     private def try_init_hw_decoder(avcc : Bytes) : Nil
       return unless @hardware && Kino::HW.decode_supported?("avc1")
-      @hw_decoder = Kino::HW::VideoDecoder.new("avc1", avcc)
+      hw = Kino::HW::VideoDecoder.new("avc1", avcc)
+      hw.zero_copy = @zero_copy
+      @hw_decoder = hw
     rescue Kino::HW::Error
       @hw_decoder = nil
       @hw_failed = true
