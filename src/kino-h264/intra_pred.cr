@@ -424,5 +424,207 @@ module Kino::H264
         end
       end
     end
+
+    # Predicts an 8x8 luma block at (*x0*, *y0*) into *pred* (64 bytes, stride 8)
+    # per ITU-T H.264 Section 8.3.2 (including mandatory 3-tap reference filtering).
+    def self.predict_8x8(
+      plane : Pointer(UInt8),
+      stride : Int32,
+      x0 : Int32,
+      y0 : Int32,
+      mode : Int32,
+      pred : Pointer(UInt8),
+      *,
+      avail_top : Bool,
+      avail_left : Bool,
+      avail_tl : Bool,
+      avail_tr : Bool,
+    ) : Nil
+      # Load and low-pass filter reference samples:
+      # t[0..15] = filtered top, l[0..7] = filtered left, tl = filtered top-left.
+      raw_t = StaticArray(Int32, 16).new(128)
+      raw_l = StaticArray(Int32, 8).new(128)
+      raw_tl = 128
+
+      if avail_top
+        top_ptr = plane + (y0 - 1) * stride + x0
+        8.times { |i| raw_t[i] = top_ptr[i].to_i32 }
+        if avail_tr
+          8.times { |i| raw_t[8 + i] = top_ptr[8 + i].to_i32 }
+        else
+          t7 = raw_t[7]
+          8.times { |i| raw_t[8 + i] = t7 }
+        end
+      end
+      if avail_left
+        8.times { |i| raw_l[i] = plane[(y0 + i) * stride + x0 - 1].to_i32 }
+      end
+      if avail_tl
+        raw_tl = plane[(y0 - 1) * stride + x0 - 1].to_i32
+      end
+
+      t = StaticArray(Int32, 16).new(128)
+      l = StaticArray(Int32, 8).new(128)
+      tl = 128
+
+      if avail_top
+        t0_prev = avail_tl ? raw_tl : raw_t[0]
+        t[0] = (t0_prev + 2 * raw_t[0] + raw_t[1] + 2) >> 2
+        1.upto(14) { |i| t[i] = (raw_t[i - 1] + 2 * raw_t[i] + raw_t[i + 1] + 2) >> 2 }
+        t[15] = (raw_t[14] + 3 * raw_t[15] + 2) >> 2
+      end
+      if avail_left
+        l0_prev = avail_tl ? raw_tl : raw_l[0]
+        l[0] = (l0_prev + 2 * raw_l[0] + raw_l[1] + 2) >> 2
+        1.upto(6) { |i| l[i] = (raw_l[i - 1] + 2 * raw_l[i] + raw_l[i + 1] + 2) >> 2 }
+        l[7] = (raw_l[6] + 3 * raw_l[7] + 2) >> 2
+      end
+      if avail_tl
+        if avail_top && avail_left
+          tl = (raw_l[0] + 2 * raw_tl + raw_t[0] + 2) >> 2
+        elsif avail_top
+          tl = (3 * raw_tl + raw_t[0] + 2) >> 2
+        elsif avail_left
+          tl = (3 * raw_tl + raw_l[0] + 2) >> 2
+        else
+          tl = raw_tl
+        end
+      end
+
+      case mode
+      when 0 # Vertical
+        8.times do |r|
+          8.times { |c| pred[r * 8 + c] = t[c].to_u8 }
+        end
+      when 1 # Horizontal
+        8.times do |r|
+          val = l[r].to_u8
+          8.times { |c| pred[r * 8 + c] = val }
+        end
+      when 2 # DC
+        dc = if avail_top && avail_left
+               sum = 8
+               8.times { |i| sum += t[i] + l[i] }
+               sum >> 4
+             elsif avail_top
+               sum = 4
+               8.times { |i| sum += t[i] }
+               sum >> 3
+             elsif avail_left
+               sum = 4
+               8.times { |i| sum += l[i] }
+               sum >> 3
+             else
+               128
+             end
+        val = dc.to_u8
+        64.times { |i| pred[i] = val }
+      when 3 # Diagonal Down-Left
+        8.times do |r|
+          8.times do |c|
+            val = if r == 7 && c == 7
+                    (t[14] + 3 * t[15] + 2) >> 2
+                  else
+                    pos = r + c
+                    (t[pos] + 2 * t[pos + 1] + t[pos + 2] + 2) >> 2
+                  end
+            pred[r * 8 + c] = val.to_u8
+          end
+        end
+      when 4 # Diagonal Down-Right
+        # Ring p = [l7..l0, tl, t0..t7] (17 entries, tl at index 8)
+        p = StaticArray(Int32, 17).new(0)
+        8.times { |i| p[7 - i] = l[i] }
+        p[8] = tl
+        8.times { |i| p[9 + i] = t[i] }
+        8.times do |r|
+          8.times do |c|
+            idx = 8 + c - r
+            pred[r * 8 + c] = ((p[idx - 1] + 2 * p[idx] + p[idx + 1] + 2) >> 2).to_u8
+          end
+        end
+      when 5 # Vertical-Right
+        p = StaticArray(Int32, 17).new(0)
+        8.times { |i| p[7 - i] = l[i] }
+        p[8] = tl
+        8.times { |i| p[9 + i] = t[i] }
+        8.times do |r|
+          8.times do |c|
+            zvr = 2 * c - r
+            val = if zvr >= 0
+                    base = 8 + c - (r >> 1)
+                    if zvr.even?
+                      (p[base] + p[base + 1] + 1) >> 1
+                    else
+                      (p[base - 1] + 2 * p[base] + p[base + 1] + 2) >> 2
+                    end
+                  elsif zvr == -1
+                    (l[0] + 2 * tl + t[0] + 2) >> 2
+                  else
+                    idx = 8 + zvr + 1
+                    (p[idx - 1] + 2 * p[idx] + p[idx + 1] + 2) >> 2
+                  end
+            pred[r * 8 + c] = val.to_u8
+          end
+        end
+      when 6 # Horizontal-Down
+        p = StaticArray(Int32, 17).new(0)
+        8.times { |i| p[7 - i] = l[i] }
+        p[8] = tl
+        8.times { |i| p[9 + i] = t[i] }
+        8.times do |r|
+          8.times do |c|
+            zhd = 2 * r - c
+            val = if zhd >= 0
+                    base = 8 - r + (c >> 1)
+                    if zhd.even?
+                      (p[base] + p[base - 1] + 1) >> 1
+                    else
+                      (p[base + 1] + 2 * p[base] + p[base - 1] + 2) >> 2
+                    end
+                  elsif zhd == -1
+                    (l[0] + 2 * tl + t[0] + 2) >> 2
+                  else
+                    idx = 7 - zhd
+                    (p[idx - 1] + 2 * p[idx] + p[idx + 1] + 2) >> 2
+                  end
+            pred[r * 8 + c] = val.to_u8
+          end
+        end
+      when 7 # Vertical-Left
+        8.times do |r|
+          shift = r >> 1
+          8.times do |c|
+            base = c + shift
+            val = if r.even?
+                    (t[base] + t[base + 1] + 1) >> 1
+                  else
+                    (t[base] + 2 * t[base + 1] + t[base + 2] + 2) >> 2
+                  end
+            pred[r * 8 + c] = val.to_u8
+          end
+        end
+      when 8 # Horizontal-Up
+        8.times do |r|
+          8.times do |c|
+            zhu = c + 2 * r
+            val = if zhu > 13
+                    l[7]
+                  elsif zhu == 13
+                    (l[6] + 3 * l[7] + 2) >> 2
+                  elsif zhu.even?
+                    base = r + (c >> 1)
+                    (l[base] + l[base + 1] + 1) >> 1
+                  else
+                    base = r + (c >> 1)
+                    (l[base] + 2 * l[base + 1] + l[base + 2] + 2) >> 2
+                  end
+            pred[r * 8 + c] = val.to_u8
+          end
+        end
+      else
+        raise Error.new("Invalid Intra_8x8 mode #{mode}")
+      end
+    end
   end
 end

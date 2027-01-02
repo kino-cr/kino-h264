@@ -43,17 +43,39 @@ module Kino::H264
     @cur_u = Slice(UInt8).empty
     @cur_v = Slice(UInt8).empty
 
-    # Per-MB and per-4x4 metadata for CAVLC, Intra_4x4, MV prediction, and deblocking.
+    # Per-MB and per-4x4 metadata for CAVLC/CABAC, Intra_4x4/8x8, MV prediction, and deblocking.
     @nnz_y = Slice(UInt8).empty
     @nnz_u = Slice(UInt8).empty
     @nnz_v = Slice(UInt8).empty
     @intra4x4_modes = Slice(UInt8).empty
     @ref_idx = Slice(Int8).empty
     @ref_pic_id = Slice(Int32).empty
+    @ref_poc_l0 = Slice(Int32).empty
     @mv_x = Slice(Int16).empty
     @mv_y = Slice(Int16).empty
+    @ref_idx_l1 = Slice(Int8).empty
+    @ref_pic_id_l1 = Slice(Int32).empty
+    @ref_poc_l1 = Slice(Int32).empty
+    @mv_l1_x = Slice(Int16).empty
+    @mv_l1_y = Slice(Int16).empty
+    @blk_direct = Slice(Bool).empty
+    @mvd_l0_x = Slice(Int16).empty
+    @mvd_l0_y = Slice(Int16).empty
+    @mvd_l1_x = Slice(Int16).empty
+    @mvd_l1_y = Slice(Int16).empty
     @mb_qp = Slice(Int32).empty
     @mb_intra = Slice(Bool).empty
+    @mb_skip = Slice(Bool).empty
+    @mb_type_raw = Slice(Int32).empty
+    @mb_i16x16 = Slice(Bool).empty
+    @mb_ipcm = Slice(Bool).empty
+    @mb_transform_8x8 = Slice(Bool).empty
+    @mb_intra_chroma_mode = Slice(UInt8).empty
+    @mb_cbp_luma = Slice(Int32).empty
+    @mb_cbp_chroma = Slice(Int32).empty
+    @cbf_luma_dc = Slice(UInt8).empty
+    @cbf_cb_dc = Slice(UInt8).empty
+    @cbf_cr_dc = Slice(UInt8).empty
     @mb_slice_id = Slice(Int32).empty
     @mb_deblock_idc = Slice(Int32).empty
     @mb_alpha_off = Slice(Int32).empty
@@ -63,14 +85,27 @@ module Kino::H264
     @cur_slice_id : Int32 = 0
     @cur_qp : Int32 = 26
     @cur_pic_id : Int32 = 0
+    @cur_poc : Int32 = 0
     @cur_frame_keyframe : Bool = false
+    @cur_has_l1 : Bool = false
     @cur_num_ref_l0 : Int32 = 1
+    @cur_num_ref_l1 : Int32 = 0
+    @cur_direct_spatial : Bool = true
+    @cur_direct_8x8_inference : Bool = true
+    @cur_transform_8x8_mode : Bool = false
     @cur_chroma_qp_offset : Int32 = 0
+    @cur_second_chroma_qp_offset : Int32 = 0
     @cur_constrained_intra : Bool = false
     @cur_deblock_idc : Int32 = 0
     @cur_alpha_off : Int32 = 0
     @cur_beta_off : Int32 = 0
+    @cur_weighted_bipred_idc : Int32 = 0
+    @cur_pred_weight : PredWeightTable? = nil
+    @cur_scaling_4x4 : Array(Array(Int32))? = nil
+    @cur_scaling_8x8 : Array(Array(Int32))? = nil
+    @prev_mb_qp_delta_nonzero : Bool = false
     @ref_list_l0 = [] of RefFrame
+    @ref_list_l1 = [] of RefFrame
 
     private record MvNeighbor, avail : Bool, ref_idx : Int32, mvx : Int32, mvy : Int32
 
@@ -78,6 +113,12 @@ module Kino::H264
     @pred_y = StaticArray(UInt8, 256).new(0_u8)
     @pred_u = StaticArray(UInt8, 64).new(0_u8)
     @pred_v = StaticArray(UInt8, 64).new(0_u8)
+    @tmp_bipred_y0 = StaticArray(UInt8, 256).new(0_u8)
+    @tmp_bipred_y1 = StaticArray(UInt8, 256).new(0_u8)
+    @tmp_bipred_u0 = StaticArray(UInt8, 64).new(0_u8)
+    @tmp_bipred_u1 = StaticArray(UInt8, 64).new(0_u8)
+    @tmp_bipred_v0 = StaticArray(UInt8, 64).new(0_u8)
+    @tmp_bipred_v1 = StaticArray(UInt8, 64).new(0_u8)
     @luma_blocks = StaticArray(Int32, 256).new(0)
     @luma_dc = StaticArray(Int32, 16).new(0)
     @chroma_u_blocks = StaticArray(Int32, 64).new(0)
@@ -128,13 +169,24 @@ module Kino::H264
       try_init_hw_decoder(avcc) if @hardware
     end
 
-    # Splits an Annex-B stream (`00 00 01` / `00 00 00 01`) and decodes all frames.
+    # Splits an Annex-B stream (`00 00 01` / `00 00 00 01`) and decodes all frames
+    # in presentation (POC) order.
     def decode_annex_b(data : Bytes) : Array(DecodedFrame)
       frames = [] of DecodedFrame
+      gop = [] of DecodedFrame
       Kino::HW::AnnexB.split_nals(data).each do |nal|
         if frame = decode_nal(nal)
-          frames << frame
+          if frame.keyframe? && !gop.empty?
+            gop.sort_by!(&.poc)
+            frames.concat(gop)
+            gop.clear
+          end
+          gop << frame
         end
+      end
+      unless gop.empty?
+        gop.sort_by!(&.poc)
+        frames.concat(gop)
       end
       frames
     end
@@ -156,9 +208,24 @@ module Kino::H264
 
     # Decodes one length-prefixed AVCC access unit (such as a sample from `Kino::MP4::Reader`).
     def decode_avcc_sample(sample : Bytes, length_size : Int32 = @avcc_length_size) : DecodedFrame?
-      if vf = decode_avcc_video_frame(sample, length_size)
-        DecodedFrame.from_video_frame(vf)
+      if @hw_decoder
+        if vf = decode_avcc_video_frame(sample, length_size)
+          return DecodedFrame.from_video_frame(vf)
+        end
+        return
       end
+
+      nals = split_avcc_nals(sample, length_size)
+      return if nals.empty?
+      vcl_nals, _ = extract_avcc_vcl_nals(nals)
+      return if vcl_nals.empty?
+      result : DecodedFrame? = nil
+      vcl_nals.each do |nal|
+        if decoded = decode_nal_sw(nal)
+          result = decoded
+        end
+      end
+      result
     end
 
     # Decodes one length-prefixed AVCC access unit into a universal `Kino::Video::Frame`
@@ -303,7 +370,7 @@ module Kino::H264
         @sps_map[sps.sps_id] = sps
         @active_sps = sps
       elsif nal_type == 8
-        pps = PPS.parse(br)
+        pps = PPS.parse(br, @sps_map)
         @pps_map[pps.pps_id] = pps
       end
     end
@@ -371,7 +438,7 @@ module Kino::H264
       end
     end
 
-    # --- Pure-Crystal Software H.264 Baseline Decoder ---
+    # --- Pure-Crystal Software H.264 Baseline / Main / High Decoder ---
 
     private def decode_nal_sw(nal : Bytes) : DecodedFrame?
       header_byte = nal[0]
@@ -385,7 +452,15 @@ module Kino::H264
       begin_frame_if_needed(header, sps, pps)
       begin_slice(header, sps, pps)
 
-      next_mb = header.i_slice? ? decode_i_slice(br, header.first_mb_in_slice) : decode_p_slice(br, header.first_mb_in_slice)
+      next_mb = if pps.entropy_coding_mode_flag?
+                  decode_slice_cabac(br, header)
+                elsif header.i_slice?
+                  decode_i_slice(br, header.first_mb_in_slice)
+                elsif header.p_slice?
+                  decode_p_slice(br, header.first_mb_in_slice)
+                else
+                  raise Error.new("CAVLC B-slices are not yet supported; use CABAC Main/High profile")
+                end
       return unless next_mb >= @mb_w * @mb_h
       finish_frame(header, sps, pps)
     end
@@ -395,16 +470,40 @@ module Kino::H264
       return unless header.first_mb_in_slice == 0
       @ref_idx.fill(-2_i8)
       @ref_pic_id.fill(-1)
+      @ref_poc_l0.fill(0)
       @mv_x.fill(0_i16)
       @mv_y.fill(0_i16)
+      @ref_idx_l1.fill(-2_i8)
+      @ref_pic_id_l1.fill(-1)
+      @ref_poc_l1.fill(0)
+      @mv_l1_x.fill(0_i16)
+      @mv_l1_y.fill(0_i16)
+      @blk_direct.fill(false)
+      @mvd_l0_x.fill(0_i16)
+      @mvd_l0_y.fill(0_i16)
+      @mvd_l1_x.fill(0_i16)
+      @mvd_l1_y.fill(0_i16)
       @mb_slice_id.fill(-1)
       @mb_intra.fill(false)
+      @mb_skip.fill(false)
+      @mb_type_raw.fill(0)
+      @mb_i16x16.fill(false)
+      @mb_ipcm.fill(false)
+      @mb_transform_8x8.fill(false)
+      @mb_intra_chroma_mode.fill(0_u8)
+      @mb_cbp_luma.fill(0)
+      @mb_cbp_chroma.fill(0)
+      @cbf_luma_dc.fill(0_u8)
+      @cbf_cb_dc.fill(0_u8)
+      @cbf_cr_dc.fill(0_u8)
       @nnz_y.fill(0_u8)
       @nnz_u.fill(0_u8)
       @nnz_v.fill(0_u8)
       @cur_slice_id = 0
+      @cur_has_l1 = false
       @cur_frame_keyframe = header.idr_pic_flag?
       @cur_pic_id = @dpb.next_pic_id
+      @cur_poc = @dpb.compute_poc(header, sps)
     end
 
     private def ensure_frame_buffers(sps : SPS) : Nil
@@ -426,10 +525,32 @@ module Kino::H264
       @intra4x4_modes = Slice(UInt8).new(num_4x4, 2_u8)
       @ref_idx = Slice(Int8).new(num_4x4, -2_i8)
       @ref_pic_id = Slice(Int32).new(num_4x4, -1)
+      @ref_poc_l0 = Slice(Int32).new(num_4x4, 0)
       @mv_x = Slice(Int16).new(num_4x4, 0_i16)
       @mv_y = Slice(Int16).new(num_4x4, 0_i16)
+      @ref_idx_l1 = Slice(Int8).new(num_4x4, -2_i8)
+      @ref_pic_id_l1 = Slice(Int32).new(num_4x4, -1)
+      @ref_poc_l1 = Slice(Int32).new(num_4x4, 0)
+      @mv_l1_x = Slice(Int16).new(num_4x4, 0_i16)
+      @mv_l1_y = Slice(Int16).new(num_4x4, 0_i16)
+      @blk_direct = Slice(Bool).new(num_4x4, false)
+      @mvd_l0_x = Slice(Int16).new(num_4x4, 0_i16)
+      @mvd_l0_y = Slice(Int16).new(num_4x4, 0_i16)
+      @mvd_l1_x = Slice(Int16).new(num_4x4, 0_i16)
+      @mvd_l1_y = Slice(Int16).new(num_4x4, 0_i16)
       @mb_qp = Slice(Int32).new(num_mbs, 26)
       @mb_intra = Slice(Bool).new(num_mbs, false)
+      @mb_skip = Slice(Bool).new(num_mbs, false)
+      @mb_type_raw = Slice(Int32).new(num_mbs, 0)
+      @mb_i16x16 = Slice(Bool).new(num_mbs, false)
+      @mb_ipcm = Slice(Bool).new(num_mbs, false)
+      @mb_transform_8x8 = Slice(Bool).new(num_mbs, false)
+      @mb_intra_chroma_mode = Slice(UInt8).new(num_mbs, 0_u8)
+      @mb_cbp_luma = Slice(Int32).new(num_mbs, 0)
+      @mb_cbp_chroma = Slice(Int32).new(num_mbs, 0)
+      @cbf_luma_dc = Slice(UInt8).new(num_mbs, 0_u8)
+      @cbf_cb_dc = Slice(UInt8).new(num_mbs, 0_u8)
+      @cbf_cr_dc = Slice(UInt8).new(num_mbs, 0_u8)
       @mb_slice_id = Slice(Int32).new(num_mbs, -1)
       @mb_deblock_idc = Slice(Int32).new(num_mbs, 0)
       @mb_alpha_off = Slice(Int32).new(num_mbs, 0)
@@ -440,12 +561,48 @@ module Kino::H264
       @cur_slice_id += 1
       @cur_qp = header.slice_qp
       @cur_num_ref_l0 = header.num_ref_idx_l0_active
+      @cur_num_ref_l1 = header.num_ref_idx_l1_active
+      @cur_direct_spatial = header.direct_spatial_mv_pred_flag?
+      @cur_direct_8x8_inference = sps.direct_8x8_inference_flag?
+      @cur_transform_8x8_mode = pps.transform_8x8_mode_flag?
       @cur_chroma_qp_offset = pps.chroma_qp_index_offset
+      @cur_second_chroma_qp_offset = pps.second_chroma_qp_index_offset
       @cur_constrained_intra = pps.constrained_intra_pred_flag?
       @cur_deblock_idc = header.disable_deblocking_filter_idc
       @cur_alpha_off = header.slice_alpha_c0_offset_div2 * 2
       @cur_beta_off = header.slice_beta_offset_div2 * 2
-      @ref_list_l0 = header.p_slice? ? @dpb.build_ref_list_l0(header, sps) : [] of RefFrame
+      @cur_weighted_bipred_idc = pps.weighted_bipred_idc
+      @cur_pred_weight = header.pred_weight_table
+
+      if pps.pic_scaling_matrix_present_flag?
+        @cur_scaling_4x4 = pps.scaling_list_4x4
+        @cur_scaling_8x8 = pps.scaling_list_8x8
+      elsif sps.seq_scaling_matrix_present_flag?
+        @cur_scaling_4x4 = sps.scaling_list_4x4
+        @cur_scaling_8x8 = sps.scaling_list_8x8
+      else
+        @cur_scaling_4x4 = nil
+        @cur_scaling_8x8 = nil
+      end
+
+      if header.b_slice?
+        @cur_has_l1 = true
+        @ref_list_l0, @ref_list_l1 = @dpb.build_ref_lists_b(header, sps, @cur_poc)
+      elsif header.p_slice?
+        @ref_list_l0 = @dpb.build_ref_list_l0(header, sps)
+        @ref_list_l1 = [] of RefFrame
+      else
+        @ref_list_l0 = [] of RefFrame
+        @ref_list_l1 = [] of RefFrame
+      end
+    end
+
+    private def active_scaling_4x4(idx : Int32) : Array(Int32)?
+      @cur_scaling_4x4.try(&.[idx])
+    end
+
+    private def active_scaling_8x8(idx : Int32) : Array(Int32)?
+      @cur_scaling_8x8.try(&.[idx])
     end
 
     private def decode_i_slice(br : BitReader, first_mb : Int32) : Int32
@@ -691,13 +848,16 @@ module Kino::H264
       mb_x = mb_idx % @mb_w
       mb_y = mb_idx // @mb_w
       @mb_intra[mb_idx] = false
+      @mb_i16x16[mb_idx] = false
+      @mb_ipcm[mb_idx] = false
+      @mb_transform_8x8[mb_idx] = false
       @mb_qp[mb_idx] = @cur_qp
       set_mb_intra4x4_dc(mb_x, mb_y)
 
       mv_x, mv_y = derive_p_skip_mv(mb_x * 4, mb_y * 4)
       ref = ref_frame_for(0)
-      set_block_inter_state(mb_x * 4, mb_y * 4, 4, 4, 0_i8, ref.pic_id, mv_x.to_i16, mv_y.to_i16)
-      mc_partition(ref, mb_x * 16, mb_y * 16, 16, 16, mv_x, mv_y, @cur_y.to_unsafe, @stride_y, @cur_u.to_unsafe, @cur_v.to_unsafe, @stride_c, direct_to_frame: true)
+      set_block_inter_state_dual(mb_x * 4, mb_y * 4, 4, 4, 0_i8, ref.pic_id, ref.poc, mv_x.to_i16, mv_y.to_i16, -1_i8, -1, 0, 0_i16, 0_i16)
+      mc_bipred_partition(mb_x * 16, mb_y * 16, 0, 0, 16, 16, 0, mv_x, mv_y, -1, 0, 0, direct_to_frame: true)
       clear_mb_nnz(mb_x, mb_y)
     end
 
@@ -937,9 +1097,10 @@ module Kino::H264
         clear_mb_nnz_c(mb_x, mb_y)
       end
 
-      qp_c = Transform::CHROMA_QP[(@cur_qp + @cur_chroma_qp_offset).clamp(0, 51)]
-      reconstruct_chroma_plane(@chroma_u_dc.to_unsafe, @chroma_u_blocks.to_unsafe, @pred_u.to_unsafe, @cur_u.to_unsafe, cx0, cy0, qp_c)
-      reconstruct_chroma_plane(@chroma_v_dc.to_unsafe, @chroma_v_blocks.to_unsafe, @pred_v.to_unsafe, @cur_v.to_unsafe, cx0, cy0, qp_c)
+      qp_cb = Transform::CHROMA_QP[(@cur_qp + @cur_chroma_qp_offset).clamp(0, 51)]
+      qp_cr = Transform::CHROMA_QP[(@cur_qp + @cur_second_chroma_qp_offset).clamp(0, 51)]
+      reconstruct_chroma_plane(@chroma_u_dc.to_unsafe, @chroma_u_blocks.to_unsafe, @pred_u.to_unsafe, @cur_u.to_unsafe, cx0, cy0, qp_cb)
+      reconstruct_chroma_plane(@chroma_v_dc.to_unsafe, @chroma_v_blocks.to_unsafe, @pred_v.to_unsafe, @cur_v.to_unsafe, cx0, cy0, qp_cr)
     end
 
     private def decode_chroma_ac_plane(br : BitReader, blocks : Pointer(Int32), nnz : Slice(UInt8), mb_x : Int32, mb_y : Int32) : Nil
@@ -959,14 +1120,15 @@ module Kino::H264
       cx0 : Int32,
       cy0 : Int32,
       qp_c : Int32,
+      scaling_list : Array(Int32)? = nil,
     ) : Nil
       dc_out = StaticArray(Int32, 4).new(0)
-      Transform.inverse_hadamard_2x2_dequant(dc_in, dc_out.to_unsafe, qp_c)
+      Transform.inverse_hadamard_2x2_dequant(dc_in, dc_out.to_unsafe, qp_c, scale0: scaling_list ? scaling_list[0] : 16)
       res = StaticArray(Int32, 16).new(0)
       4.times do |blk_idx|
         bx = CHROMA_X4[blk_idx] * 4
         by = CHROMA_Y4[blk_idx] * 4
-        Transform.dequant_inverse_4x4(ac_blocks + blk_idx * 16, res.to_unsafe, qp_c, dc_override: dc_out[blk_idx])
+        Transform.dequant_inverse_4x4(ac_blocks + blk_idx * 16, res.to_unsafe, qp_c, dc_override: dc_out[blk_idx], scaling_list: scaling_list)
         add_res_4x4(dst, @stride_c, cx0 + bx, cy0 + by, pred + by * 8 + bx, 8, res.to_unsafe)
       end
     end
@@ -1225,9 +1387,23 @@ module Kino::H264
         ref_pic_id: @ref_pic_id,
         mv_x: @mv_x,
         mv_y: @mv_y,
+        second_chroma_qp_offset: pps.second_chroma_qp_index_offset,
+        ref_pic_id_l1: @ref_pic_id_l1,
+        mv_l1_x: @mv_l1_x,
+        mv_l1_y: @mv_l1_y,
+        mb_transform_8x8: @mb_transform_8x8,
+        has_l1: @cur_has_l1,
       )
       Deblock.filter_frame(ctx)
-      @dpb.store_reference(@cur_y, @cur_u, @cur_v, header, sps, @cur_pic_id)
+      @dpb.store_reference(
+        @cur_y, @cur_u, @cur_v, header, sps, @cur_pic_id,
+        poc: @cur_poc,
+        ref_idx_l0: @ref_idx, ref_idx_l1: @ref_idx_l1,
+        ref_poc_l0: @ref_poc_l0, ref_poc_l1: @ref_poc_l1,
+        mv_l0_x: @mv_x, mv_l0_y: @mv_y,
+        mv_l1_x: @mv_l1_x, mv_l1_y: @mv_l1_y,
+        mb_intra: @mb_intra,
+      )
       build_cropped_frame(sps)
     end
 
@@ -1265,6 +1441,7 @@ module Kino::H264
         keyframe: @cur_frame_keyframe,
         color_space: sps.color_space,
         color_range: sps.color_range,
+        poc: @cur_poc,
       )
     end
   end

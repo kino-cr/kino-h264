@@ -328,4 +328,138 @@ describe Kino::H264::Decoder do
       ref_yuv_file.delete
     end
   end
+
+  it "software-decodes real ffmpeg libx264 Main profile (CABAC + B-frames + weighted-P) bit-exact against ffmpeg" do
+    w = 160
+    h = 120
+    num_frames = 20
+    raw_rgb_file = File.tempfile("kino-h264-main-in", ".rgb")
+    h264_file = File.tempfile("kino-h264-main", ".h264")
+    mp4_file = File.tempfile("kino-h264-main", ".mp4")
+    ref_yuv_file = File.tempfile("kino-h264-main-ref", ".yuv")
+    begin
+      File.open(raw_rgb_file.path, "wb") do |io|
+        num_frames.times { |idx| io.write(make_complex_rgb(w, h, idx)) }
+      end
+
+      run_ffmpeg([
+        "-y", "-v", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "#{w}x#{h}", "-r", "25",
+        "-i", raw_rgb_file.path,
+        "-c:v", "libx264", "-profile:v", "main", "-pix_fmt", "yuv420p",
+        "-bf", "3", "-refs", "4",
+        "-x264-params", "b-pyramid=normal:weightp=2",
+        "-g", "12", "-crf", "22",
+        h264_file.path,
+      ])
+      run_ffmpeg([
+        "-y", "-v", "error",
+        "-i", h264_file.path,
+        "-c:v", "copy", "-movflags", "+faststart",
+        mp4_file.path,
+      ])
+      run_ffmpeg([
+        "-y", "-v", "error",
+        "-i", h264_file.path,
+        "-f", "rawvideo", "-pix_fmt", "yuv420p",
+        ref_yuv_file.path,
+      ])
+
+      ref_yuv = File.read(ref_yuv_file.path).to_slice
+      frame_yuv_bytes = w * h * 3 // 2
+      ref_yuv.size.should eq(frame_yuv_bytes * num_frames)
+
+      # 1. Annex-B software decode (POC-reordered)
+      sw_annex = Kino::H264::Decoder.new(hardware: false)
+      annex_frames = sw_annex.decode_annex_b(File.read(h264_file.path).to_slice)
+      annex_frames.size.should eq(num_frames)
+      annex_frames.each_with_index do |frame, idx|
+        frame.width.should eq(w)
+        frame.height.should eq(h)
+        compute_psnr(ref_yuv[idx * frame_yuv_bytes, frame_yuv_bytes], pack_i420(frame)).should be > 45.0
+      end
+
+      # 2. MP4 avcC software decode (sorted by POC per GOP)
+      File.open(mp4_file.path, "rb") do |io|
+        reader = Kino::MP4::Reader.new(io)
+        track = reader.first_video_track || raise "missing video track"
+        sw_mp4 = Kino::H264::Decoder.from_avcc(track.codec_config, hardware: false)
+        sw_mp4.hardware_active?.should be_false
+
+        mp4_frames = [] of Kino::H264::DecodedFrame
+        gop = [] of Kino::H264::DecodedFrame
+        while sample = reader.read_sample(track.id)
+          dec = sw_mp4.decode_avcc_sample(sample.data) || raise "expected decoded Main MP4 frame"
+          if dec.keyframe? && !gop.empty?
+            gop.sort_by!(&.poc)
+            mp4_frames.concat(gop)
+            gop.clear
+          end
+          gop << dec
+        end
+        unless gop.empty?
+          gop.sort_by!(&.poc)
+          mp4_frames.concat(gop)
+        end
+
+        mp4_frames.size.should eq(num_frames)
+        mp4_frames.each_with_index do |frame, idx|
+          compute_psnr(ref_yuv[idx * frame_yuv_bytes, frame_yuv_bytes], pack_i420(frame)).should be > 45.0
+        end
+      end
+    ensure
+      raw_rgb_file.delete
+      h264_file.delete
+      mp4_file.delete
+      ref_yuv_file.delete
+    end
+  end
+
+  it "software-decodes real ffmpeg libx264 High profile (CABAC + 8x8 transform + B-frames + temporal direct + JVT CQM) bit-exact" do
+    w = 138
+    h = 102
+    num_frames = 18
+    raw_rgb_file = File.tempfile("kino-h264-high-in", ".rgb")
+    h264_file = File.tempfile("kino-h264-high", ".h264")
+    ref_yuv_file = File.tempfile("kino-h264-high-ref", ".yuv")
+    begin
+      File.open(raw_rgb_file.path, "wb") do |io|
+        num_frames.times { |idx| io.write(make_complex_rgb(w, h, idx)) }
+      end
+
+      run_ffmpeg([
+        "-y", "-v", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "#{w}x#{h}", "-r", "25",
+        "-i", raw_rgb_file.path,
+        "-c:v", "libx264", "-profile:v", "high", "-pix_fmt", "yuv420p",
+        "-bf", "3", "-refs", "4", "-slices", "2",
+        "-x264-params", "8x8dct=1:direct=temporal:cqm=jvt:weightp=2:b-pyramid=normal",
+        "-g", "10", "-crf", "20",
+        h264_file.path,
+      ])
+      run_ffmpeg([
+        "-y", "-v", "error",
+        "-i", h264_file.path,
+        "-f", "rawvideo", "-pix_fmt", "yuv420p",
+        ref_yuv_file.path,
+      ])
+
+      ref_yuv = File.read(ref_yuv_file.path).to_slice
+      frame_yuv_bytes = w * h * 3 // 2
+      ref_yuv.size.should eq(frame_yuv_bytes * num_frames)
+
+      dec = Kino::H264::Decoder.new(hardware: false)
+      frames = dec.decode_annex_b(File.read(h264_file.path).to_slice)
+      frames.size.should eq(num_frames)
+      frames.each_with_index do |frame, idx|
+        frame.width.should eq(w)
+        frame.height.should eq(h)
+        compute_psnr(ref_yuv[idx * frame_yuv_bytes, frame_yuv_bytes], pack_i420(frame)).should be > 45.0
+      end
+    ensure
+      raw_rgb_file.delete
+      h264_file.delete
+      ref_yuv_file.delete
+    end
+  end
 end

@@ -54,10 +54,16 @@ module Kino::H264
       getter mb_alpha_off : Slice(Int32)
       getter mb_beta_off : Slice(Int32)
       getter chroma_qp_offset : Int32
+      getter second_chroma_qp_offset : Int32
       getter nnz_y : Slice(UInt8)
       getter ref_pic_id : Slice(Int32)
       getter mv_x : Slice(Int16)
       getter mv_y : Slice(Int16)
+      getter ref_pic_id_l1 : Slice(Int32)
+      getter mv_l1_x : Slice(Int16)
+      getter mv_l1_y : Slice(Int16)
+      getter mb_transform_8x8 : Slice(Bool)
+      getter? has_l1 : Bool
 
       def initialize(
         @y : Pointer(UInt8),
@@ -78,6 +84,12 @@ module Kino::H264
         @ref_pic_id : Slice(Int32),
         @mv_x : Slice(Int16),
         @mv_y : Slice(Int16),
+        @second_chroma_qp_offset : Int32 = @chroma_qp_offset,
+        @ref_pic_id_l1 : Slice(Int32) = Slice(Int32).empty,
+        @mv_l1_x : Slice(Int16) = Slice(Int16).empty,
+        @mv_l1_y : Slice(Int16) = Slice(Int16).empty,
+        @mb_transform_8x8 : Slice(Bool) = Slice(Bool).empty,
+        @has_l1 : Bool = false,
       )
       end
     end
@@ -112,8 +124,10 @@ module Kino::H264
       alpha_off = ctx.mb_alpha_off[mb_idx]
       beta_off = ctx.mb_beta_off[mb_idx]
 
+      t8x8 = !ctx.mb_transform_8x8.empty? && ctx.mb_transform_8x8[mb_idx]
       4.times do |edge|
         next if edge == 0 && !filter_left
+        next if t8x8 && (edge & 1) != 0
         qp_p = edge == 0 ? ctx.mb_qp[mb_idx - 1] : qp_q
         qp_av = (qp_p + qp_q + 1) >> 1
         index_a = (qp_av + alpha_off).clamp(0, 51)
@@ -142,8 +156,10 @@ module Kino::H264
       alpha_off = ctx.mb_alpha_off[mb_idx]
       beta_off = ctx.mb_beta_off[mb_idx]
 
+      t8x8 = !ctx.mb_transform_8x8.empty? && ctx.mb_transform_8x8[mb_idx]
       4.times do |edge|
         next if edge == 0 && !filter_top
+        next if t8x8 && (edge & 1) != 0
         qp_p = edge == 0 ? ctx.mb_qp[mb_idx - ctx.mb_w] : qp_q
         qp_av = (qp_p + qp_q + 1) >> 1
         index_a = (qp_av + alpha_off).clamp(0, 51)
@@ -167,14 +183,19 @@ module Kino::H264
     end
 
     private def self.filter_mb_chroma_v(ctx : Context, mb_x : Int32, mb_y : Int32, filter_left : Bool) : Nil
+      filter_mb_chroma_plane_v(ctx, mb_x, mb_y, filter_left, ctx.u, ctx.chroma_qp_offset)
+      filter_mb_chroma_plane_v(ctx, mb_x, mb_y, filter_left, ctx.v, ctx.second_chroma_qp_offset)
+    end
+
+    private def self.filter_mb_chroma_plane_v(ctx : Context, mb_x : Int32, mb_y : Int32, filter_left : Bool, plane : Pointer(UInt8), qp_offset : Int32) : Nil
       mb_idx = mb_y * ctx.mb_w + mb_x
-      qp_q = chroma_qp(ctx.mb_qp[mb_idx], ctx.chroma_qp_offset)
+      qp_q = chroma_qp(ctx.mb_qp[mb_idx], qp_offset)
       alpha_off = ctx.mb_alpha_off[mb_idx]
       beta_off = ctx.mb_beta_off[mb_idx]
 
       2.times do |edge|
         next if edge == 0 && !filter_left
-        qp_p = edge == 0 ? chroma_qp(ctx.mb_qp[mb_idx - 1], ctx.chroma_qp_offset) : qp_q
+        qp_p = edge == 0 ? chroma_qp(ctx.mb_qp[mb_idx - 1], qp_offset) : qp_q
         qp_av = (qp_p + qp_q + 1) >> 1
         index_a = (qp_av + alpha_off).clamp(0, 51)
         index_b = (qp_av + beta_off).clamp(0, 51)
@@ -191,22 +212,26 @@ module Kino::H264
           cy = mb_y * 8 + blk_y * 2
           2.times do |row|
             off = (cy + row) * ctx.stride_c + cx
-            filter_chroma_line(ctx.u + off, 1, bs, alpha, beta, index_a)
-            filter_chroma_line(ctx.v + off, 1, bs, alpha, beta, index_a)
+            filter_chroma_line(plane + off, 1, bs, alpha, beta, index_a)
           end
         end
       end
     end
 
     private def self.filter_mb_chroma_h(ctx : Context, mb_x : Int32, mb_y : Int32, filter_top : Bool) : Nil
+      filter_mb_chroma_plane_h(ctx, mb_x, mb_y, filter_top, ctx.u, ctx.chroma_qp_offset)
+      filter_mb_chroma_plane_h(ctx, mb_x, mb_y, filter_top, ctx.v, ctx.second_chroma_qp_offset)
+    end
+
+    private def self.filter_mb_chroma_plane_h(ctx : Context, mb_x : Int32, mb_y : Int32, filter_top : Bool, plane : Pointer(UInt8), qp_offset : Int32) : Nil
       mb_idx = mb_y * ctx.mb_w + mb_x
-      qp_q = chroma_qp(ctx.mb_qp[mb_idx], ctx.chroma_qp_offset)
+      qp_q = chroma_qp(ctx.mb_qp[mb_idx], qp_offset)
       alpha_off = ctx.mb_alpha_off[mb_idx]
       beta_off = ctx.mb_beta_off[mb_idx]
 
       2.times do |edge|
         next if edge == 0 && !filter_top
-        qp_p = edge == 0 ? chroma_qp(ctx.mb_qp[mb_idx - ctx.mb_w], ctx.chroma_qp_offset) : qp_q
+        qp_p = edge == 0 ? chroma_qp(ctx.mb_qp[mb_idx - ctx.mb_w], qp_offset) : qp_q
         qp_av = (qp_p + qp_q + 1) >> 1
         index_a = (qp_av + alpha_off).clamp(0, 51)
         index_b = (qp_av + beta_off).clamp(0, 51)
@@ -223,8 +248,7 @@ module Kino::H264
           cx = mb_x * 8 + blk_x * 2
           2.times do |col|
             off = cy * ctx.stride_c + cx + col
-            filter_chroma_line(ctx.u + off, ctx.stride_c, bs, alpha, beta, index_a)
-            filter_chroma_line(ctx.v + off, ctx.stride_c, bs, alpha, beta, index_a)
+            filter_chroma_line(plane + off, ctx.stride_c, bs, alpha, beta, index_a)
           end
         end
       end
@@ -246,10 +270,45 @@ module Kino::H264
       idx_p = py4 * w4 + px4
       idx_q = qy4 * w4 + qx4
       return 2 if ctx.nnz_y[idx_p] > 0_u8 || ctx.nnz_y[idx_q] > 0_u8
-      return 1 if ctx.ref_pic_id[idx_p] != ctx.ref_pic_id[idx_q]
-      return 1 if (ctx.mv_x[idx_p].to_i32 - ctx.mv_x[idx_q].to_i32).abs >= 4
-      return 1 if (ctx.mv_y[idx_p].to_i32 - ctx.mv_y[idx_q].to_i32).abs >= 4
-      0
+
+      if !ctx.has_l1?
+        return 1 if ctx.ref_pic_id[idx_p] != ctx.ref_pic_id[idx_q]
+        return 1 if (ctx.mv_x[idx_p].to_i32 - ctx.mv_x[idx_q].to_i32).abs >= 4
+        return 1 if (ctx.mv_y[idx_p].to_i32 - ctx.mv_y[idx_q].to_i32).abs >= 4
+        return 0
+      end
+
+      rp0 = ctx.ref_pic_id[idx_p]
+      rp1 = ctx.ref_pic_id_l1[idx_p]
+      rq0 = ctx.ref_pic_id[idx_q]
+      rq1 = ctx.ref_pic_id_l1[idx_q]
+
+      # Per H.264 §8.7.2.1: check direct (p0==q0 && p1==q1) and swapped (p0==q1 && p1==q0) pairings.
+      direct_refs = (rp0 == rq0 && rp1 == rq1)
+      swapped_refs = (rp0 == rq1 && rp1 == rq0)
+      return 1 unless direct_refs || swapped_refs
+
+      px0 = ctx.mv_x[idx_p].to_i32; py0 = ctx.mv_y[idx_p].to_i32
+      px1 = ctx.mv_l1_x[idx_p].to_i32; py1 = ctx.mv_l1_y[idx_p].to_i32
+      qx0 = ctx.mv_x[idx_q].to_i32; qy0 = ctx.mv_y[idx_q].to_i32
+      qx1 = ctx.mv_l1_x[idx_q].to_i32; qy1 = ctx.mv_l1_y[idx_q].to_i32
+
+      if direct_refs && swapped_refs
+        # Both pairings have same refs (e.g., rp0 == rp1 == rq0 == rq1): bS=0 if either pairing has |dmv| < 4.
+        d_ok = (rp0 < 0 || ((px0 - qx0).abs < 4 && (py0 - qy0).abs < 4)) &&
+               (rp1 < 0 || ((px1 - qx1).abs < 4 && (py1 - qy1).abs < 4))
+        s_ok = (rp0 < 0 || ((px0 - qx1).abs < 4 && (py0 - qy1).abs < 4)) &&
+               (rp1 < 0 || ((px1 - qx0).abs < 4 && (py1 - qy0).abs < 4))
+        return (d_ok || s_ok) ? 0 : 1
+      elsif direct_refs
+        return 1 if rp0 >= 0 && ((px0 - qx0).abs >= 4 || (py0 - qy0).abs >= 4)
+        return 1 if rp1 >= 0 && ((px1 - qx1).abs >= 4 || (py1 - qy1).abs >= 4)
+        return 0
+      else
+        return 1 if rp0 >= 0 && ((px0 - qx1).abs >= 4 || (py0 - qy1).abs >= 4)
+        return 1 if rp1 >= 0 && ((px1 - qx0).abs >= 4 || (py1 - qy0).abs >= 4)
+        return 0
+      end
     end
 
     # Filters one 8-sample luma edge line (`ptr` points at `q0`, `step` is sample stride).

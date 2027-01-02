@@ -281,5 +281,118 @@ module Kino::H264
         end
       end
     end
+
+    # Default bi-prediction averaging: `(p0 + p1 + 1) >> 1` (H.264 §8.4.2.3.1).
+    def self.blend_bipred(
+      p0 : Pointer(UInt8),
+      p1 : Pointer(UInt8),
+      dst : Pointer(UInt8),
+      stride : Int32,
+      bw : Int32,
+      bh : Int32,
+    ) : Nil
+      bh.times do |r|
+        off = r * stride
+        bw.times do |c|
+          dst[off + c] = ((p0[off + c].to_i32 + p1[off + c].to_i32 + 1) >> 1).to_u8
+        end
+      end
+    end
+
+    # Explicit single-list weighted prediction (H.264 §8.4.2.3.2).
+    def self.weight_uni(
+      src : Pointer(UInt8),
+      dst : Pointer(UInt8),
+      stride : Int32,
+      bw : Int32,
+      bh : Int32,
+      log2_denom : Int32,
+      weight : Int32,
+      offset : Int32,
+    ) : Nil
+      if log2_denom >= 1
+        round = 1 << (log2_denom - 1)
+        bh.times do |r|
+          off = r * stride
+          bw.times do |c|
+            val = ((weight * src[off + c].to_i32 + round) >> log2_denom) + offset
+            dst[off + c] = val.clamp(0, 255).to_u8
+          end
+        end
+      else
+        bh.times do |r|
+          off = r * stride
+          bw.times do |c|
+            val = weight * src[off + c].to_i32 + offset
+            dst[off + c] = val.clamp(0, 255).to_u8
+          end
+        end
+      end
+    end
+
+    # Explicit weighted bi-prediction (H.264 §8.4.2.3.2).
+    def self.weight_bi(
+      p0 : Pointer(UInt8),
+      p1 : Pointer(UInt8),
+      dst : Pointer(UInt8),
+      stride : Int32,
+      bw : Int32,
+      bh : Int32,
+      log2_denom : Int32,
+      w0 : Int32,
+      o0 : Int32,
+      w1 : Int32,
+      o1 : Int32,
+    ) : Nil
+      shift = log2_denom + 1
+      round = 1 << log2_denom
+      o_avg = (o0 + o1 + 1) >> 1
+      bh.times do |r|
+        off = r * stride
+        bw.times do |c|
+          val = ((w0 * p0[off + c].to_i32 + w1 * p1[off + c].to_i32 + round) >> shift) + o_avg
+          dst[off + c] = val.clamp(0, 255).to_u8
+        end
+      end
+    end
+
+    # Implicit weighted bi-prediction (H.264 §8.4.2.3.2, `weighted_bipred_idc == 2`).
+    def self.implicit_weight_bi(
+      p0 : Pointer(UInt8),
+      p1 : Pointer(UInt8),
+      dst : Pointer(UInt8),
+      stride : Int32,
+      bw : Int32,
+      bh : Int32,
+      w0 : Int32,
+      w1 : Int32,
+    ) : Nil
+      bh.times do |r|
+        off = r * stride
+        bw.times do |c|
+          val = (w0 * p0[off + c].to_i32 + w1 * p1[off + c].to_i32 + 32) >> 6
+          dst[off + c] = val.clamp(0, 255).to_u8
+        end
+      end
+    end
+
+    # Computes `(w0, w1)` for implicit weighted bi-prediction from POCs (H.264 §8.4.2.3.2).
+    def self.compute_implicit_weights(
+      cur_poc : Int32,
+      poc0 : Int32,
+      poc1 : Int32,
+      long_term0 : Bool,
+      long_term1 : Bool,
+    ) : Tuple(Int32, Int32)
+      return {32, 32} if long_term0 || long_term1 || poc0 == poc1
+      tb = (cur_poc - poc0).clamp(-128, 127)
+      td = (poc1 - poc0).clamp(-128, 127)
+      return {32, 32} if td == 0
+      tx = (16_384 + (td.abs >> 1)).tdiv(td)
+      dsf = ((tb * tx + 32) >> 6).clamp(-1024, 1023)
+      w1 = dsf >> 2
+      return {32, 32} if w1 < -64 || w1 > 128
+      {64 - w1, w1}
+    end
   end
 end

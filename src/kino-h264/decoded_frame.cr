@@ -11,6 +11,7 @@ module Kino::H264
     getter y_stride : Int32
     getter uv_stride : Int32
     getter? keyframe : Bool
+    getter poc : Int32
     getter color_space : Kino::Video::ColorSpace
     getter color_range : Kino::Video::ColorRange
 
@@ -25,6 +26,7 @@ module Kino::H264
       @keyframe : Bool,
       @color_space : Kino::Video::ColorSpace = Kino::Video::ColorSpace::BT709,
       @color_range : Kino::Video::ColorRange = Kino::Video::ColorRange::Limited,
+      @poc : Int32 = 0,
     )
     end
 

@@ -2,12 +2,46 @@ module Kino::H264
   # Exact ITU-T H.264 integer 4x4 DCT, 4x4/2x2 Hadamard transforms,
   # quantization, and bit-exact inverse dequantization/IDCT.
   module Transform
-    # Zig-zag scan order for 4x4 blocks (index in raster 4x4 -> scan position).
+    # Zig-zag scan order for 4x4 blocks (scan position -> raster 4x4 index).
     ZIGZAG_4X4 = StaticArray[
       0, 1, 4, 8,
       5, 2, 3, 6,
       9, 12, 13, 10,
       7, 11, 14, 15,
+    ]
+
+    # Zig-zag scan order for 8x8 frame blocks (H.264 Table 8-14, scan pos -> raster 8x8 index).
+    ZIGZAG_8X8 = StaticArray[
+      0, 1, 8, 16, 9, 2, 3, 10,
+      17, 24, 32, 25, 18, 11, 4, 5,
+      12, 19, 26, 33, 40, 48, 41, 34,
+      27, 20, 13, 6, 7, 14, 21, 28,
+      35, 42, 49, 56, 57, 50, 43, 36,
+      29, 22, 15, 23, 30, 37, 44, 51,
+      58, 59, 52, 45, 38, 31, 39, 46,
+      53, 60, 61, 54, 47, 55, 62, 63,
+    ]
+
+    # Position type for each raster index in an 8x8 block (0..5, H.264 §8.5.9).
+    POS_TYPE_8X8 = StaticArray[
+      0, 3, 4, 3, 0, 3, 4, 3,
+      3, 1, 5, 1, 3, 1, 5, 1,
+      4, 5, 2, 5, 4, 5, 2, 5,
+      3, 1, 5, 1, 3, 1, 5, 1,
+      0, 3, 4, 3, 0, 3, 4, 3,
+      3, 1, 5, 1, 3, 1, 5, 1,
+      4, 5, 2, 5, 4, 5, 2, 5,
+      3, 1, 5, 1, 3, 1, 5, 1,
+    ]
+
+    # Inverse dequantization scaling factors V8x8[qp % 6][pos_type] (H.264 §8.5.9).
+    V_SCALE_8X8 = StaticArray[
+      StaticArray[20, 18, 32, 19, 25, 24],
+      StaticArray[22, 19, 35, 21, 28, 26],
+      StaticArray[26, 23, 42, 24, 33, 31],
+      StaticArray[28, 25, 45, 26, 35, 33],
+      StaticArray[32, 28, 51, 30, 40, 38],
+      StaticArray[36, 32, 58, 34, 46, 43],
     ]
 
     # Position type for each raster index in a 4x4 block:
@@ -118,7 +152,7 @@ module Kino::H264
     end
 
     # Inverse 4x4 Hadamard + dequantize for I_16x16 luma DC (H.264 8.5.10).
-    def self.inverse_hadamard_4x4_dequant(quant : Pointer(Int32), out_dc : Pointer(Int32), qp : Int32) : Nil
+    def self.inverse_hadamard_4x4_dequant(quant : Pointer(Int32), out_dc : Pointer(Int32), qp : Int32, scale0 : Int32 = 16) : Nil
       tmp = uninitialized Int32[16]
       4.times do |y|
         i = y * 4
@@ -136,7 +170,7 @@ module Kino::H264
         tmp[i + 3] = p0 - p3
       end
       qdiv = qp // 6
-      v0 = V_SCALE[qp % 6][0]
+      ls0 = V_SCALE[qp % 6][0] * scale0
       4.times do |x|
         a = tmp[x]
         b = tmp[x + 4]
@@ -150,19 +184,19 @@ module Kino::H264
         h1 = p1 + p2
         h2 = p1 - p2
         h3 = p0 - p3
-        if qdiv >= 2
-          shift = qdiv - 2
-          out_dc[x] = (h0 * v0) << shift
-          out_dc[x + 4] = (h1 * v0) << shift
-          out_dc[x + 8] = (h2 * v0) << shift
-          out_dc[x + 12] = (h3 * v0) << shift
+        if qdiv >= 6
+          shift = qdiv - 6
+          out_dc[x] = (h0 * ls0) << shift
+          out_dc[x + 4] = (h1 * ls0) << shift
+          out_dc[x + 8] = (h2 * ls0) << shift
+          out_dc[x + 12] = (h3 * ls0) << shift
         else
-          shift = 2 - qdiv
+          shift = 6 - qdiv
           add = 1 << (shift - 1)
-          out_dc[x] = (h0 * v0 + add) >> shift
-          out_dc[x + 4] = (h1 * v0 + add) >> shift
-          out_dc[x + 8] = (h2 * v0 + add) >> shift
-          out_dc[x + 12] = (h3 * v0 + add) >> shift
+          out_dc[x] = (h0 * ls0 + add) >> shift
+          out_dc[x + 4] = (h1 * ls0 + add) >> shift
+          out_dc[x + 8] = (h2 * ls0 + add) >> shift
+          out_dc[x + 12] = (h3 * ls0 + add) >> shift
         end
       end
     end
@@ -180,7 +214,7 @@ module Kino::H264
     end
 
     # Inverse 2x2 Hadamard + dequantize for chroma DC (H.264 8.5.11).
-    def self.inverse_hadamard_2x2_dequant(quant : Pointer(Int32), out_dc : Pointer(Int32), qp_c : Int32) : Nil
+    def self.inverse_hadamard_2x2_dequant(quant : Pointer(Int32), out_dc : Pointer(Int32), qp_c : Int32, scale0 : Int32 = 16) : Nil
       a = quant[0]
       b = quant[1]
       c = quant[2]
@@ -190,18 +224,19 @@ module Kino::H264
       h2 = a + b - c - d
       h3 = a - b - c + d
       qdiv = qp_c // 6
-      v0 = V_SCALE[qp_c % 6][0]
-      if qdiv >= 1
-        shift = qdiv - 1
-        out_dc[0] = (h0 * v0) << shift
-        out_dc[1] = (h1 * v0) << shift
-        out_dc[2] = (h2 * v0) << shift
-        out_dc[3] = (h3 * v0) << shift
+      ls0 = V_SCALE[qp_c % 6][0] * scale0
+      if qdiv >= 5
+        shift = qdiv - 5
+        out_dc[0] = (h0 * ls0) << shift
+        out_dc[1] = (h1 * ls0) << shift
+        out_dc[2] = (h2 * ls0) << shift
+        out_dc[3] = (h3 * ls0) << shift
       else
-        out_dc[0] = (h0 * v0) >> 1
-        out_dc[1] = (h1 * v0) >> 1
-        out_dc[2] = (h2 * v0) >> 1
-        out_dc[3] = (h3 * v0) >> 1
+        shift = 5 - qdiv
+        out_dc[0] = (h0 * ls0) >> shift
+        out_dc[1] = (h1 * ls0) >> shift
+        out_dc[2] = (h2 * ls0) >> shift
+        out_dc[3] = (h3 * ls0) >> shift
       end
     end
 
@@ -281,12 +316,23 @@ module Kino::H264
     # Dequantizes a 4x4 block and runs exact H.264 4x4 IDCT (H.264 8.5.12.2).
     # If *dc_override* is provided, it replaces the dequantized DC coefficient at index 0.
     def self.dequant_inverse_4x4(quant : Pointer(Int32), out_res : Pointer(Int32), qp : Int32,
-                                 dc_override : Int32? = nil) : Nil
+                                 dc_override : Int32? = nil, scaling_list : Array(Int32)? = nil) : Nil
       d = uninitialized Int32[16]
       qdiv = qp // 6
       qmod = qp % 6
-      16.times do |i|
-        d[i] = (quant[i] * V_SCALE[qmod][POS_TYPE[i]]) << qdiv
+      if sl = scaling_list
+        if qdiv >= 4
+          shift = qdiv - 4
+          16.times { |i| d[i] = (quant[i] * V_SCALE[qmod][POS_TYPE[i]] * sl[i]) << shift }
+        else
+          shift = 4 - qdiv
+          add = 1 << (shift - 1)
+          16.times { |i| d[i] = (quant[i] * V_SCALE[qmod][POS_TYPE[i]] * sl[i] + add) >> shift }
+        end
+      else
+        16.times do |i|
+          d[i] = (quant[i] * V_SCALE[qmod][POS_TYPE[i]]) << qdiv
+        end
       end
       if dc = dc_override
         d[0] = dc
@@ -323,6 +369,96 @@ module Kino::H264
         out_res[x + 4] = (e1 + e2 + 32) >> 6
         out_res[x + 8] = (e1 - e2 + 32) >> 6
         out_res[x + 12] = (e0 - e3 + 32) >> 6
+      end
+    end
+
+    # Dequantizes an 8x8 block and runs exact H.264 8x8 IDCT (H.264 §8.5.12.1 & §8.5.13).
+    def self.dequant_inverse_8x8(quant : Pointer(Int32), out_res : Pointer(Int32), qp : Int32,
+                                 scaling_list : Array(Int32)? = nil) : Nil
+      d = uninitialized Int32[64]
+      qdiv = qp // 6
+      qmod = qp % 6
+      if qdiv >= 6
+        shift = qdiv - 6
+        64.times do |i|
+          w = scaling_list ? scaling_list[i] : 16
+          d[i] = (quant[i] * V_SCALE_8X8[qmod][POS_TYPE_8X8[i]] * w) << shift
+        end
+      else
+        shift = 6 - qdiv
+        add = 1 << (shift - 1)
+        64.times do |i|
+          w = scaling_list ? scaling_list[i] : 16
+          d[i] = (quant[i] * V_SCALE_8X8[qmod][POS_TYPE_8X8[i]] * w + add) >> shift
+        end
+      end
+
+      tmp = uninitialized Int32[64]
+      # Rows
+      8.times do |y|
+        i = y * 8
+        d0 = d[i]; d1 = d[i + 1]; d2 = d[i + 2]; d3 = d[i + 3]
+        d4 = d[i + 4]; d5 = d[i + 5]; d6 = d[i + 6]; d7 = d[i + 7]
+
+        e0 = d0 + d4
+        e1 = d0 - d4
+        e2 = (d2 >> 1) - d6
+        e3 = d2 + (d6 >> 1)
+        b0 = e0 + e3
+        b1 = e1 + e2
+        b2 = e1 - e2
+        b3 = e0 - e3
+
+        a0 = d5 - d3 - d7 - (d7 >> 1)
+        a1 = d1 + d7 - d3 - (d3 >> 1)
+        a2 = d7 - d1 + d5 + (d5 >> 1)
+        a3 = d3 + d5 + d1 + (d1 >> 1)
+        b4 = a0 + (a3 >> 2)
+        b5 = a1 + (a2 >> 2)
+        b6 = (a1 >> 2) - a2
+        b7 = a3 - (a0 >> 2)
+
+        tmp[i] = b0 + b7
+        tmp[i + 1] = b1 + b6
+        tmp[i + 2] = b2 + b5
+        tmp[i + 3] = b3 + b4
+        tmp[i + 4] = b3 - b4
+        tmp[i + 5] = b2 - b5
+        tmp[i + 6] = b1 - b6
+        tmp[i + 7] = b0 - b7
+      end
+
+      # Columns
+      8.times do |x|
+        d0 = tmp[x]; d1 = tmp[x + 8]; d2 = tmp[x + 16]; d3 = tmp[x + 24]
+        d4 = tmp[x + 32]; d5 = tmp[x + 40]; d6 = tmp[x + 48]; d7 = tmp[x + 56]
+
+        e0 = d0 + d4
+        e1 = d0 - d4
+        e2 = (d2 >> 1) - d6
+        e3 = d2 + (d6 >> 1)
+        b0 = e0 + e3
+        b1 = e1 + e2
+        b2 = e1 - e2
+        b3 = e0 - e3
+
+        a0 = d5 - d3 - d7 - (d7 >> 1)
+        a1 = d1 + d7 - d3 - (d3 >> 1)
+        a2 = d7 - d1 + d5 + (d5 >> 1)
+        a3 = d3 + d5 + d1 + (d1 >> 1)
+        b4 = a0 + (a3 >> 2)
+        b5 = a1 + (a2 >> 2)
+        b6 = (a1 >> 2) - a2
+        b7 = a3 - (a0 >> 2)
+
+        out_res[x] = (b0 + b7 + 32) >> 6
+        out_res[x + 8] = (b1 + b6 + 32) >> 6
+        out_res[x + 16] = (b2 + b5 + 32) >> 6
+        out_res[x + 24] = (b3 + b4 + 32) >> 6
+        out_res[x + 32] = (b3 - b4 + 32) >> 6
+        out_res[x + 40] = (b2 - b5 + 32) >> 6
+        out_res[x + 48] = (b1 - b6 + 32) >> 6
+        out_res[x + 56] = (b0 - b7 + 32) >> 6
       end
     end
   end
