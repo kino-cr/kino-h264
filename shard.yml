@@ -8,10 +8,10 @@ authors:
 
 dependencies:
   kino-hw:
-    github: kino-cr/kino-hw
+    github: kino-player/kino-hw
     branch: main
 
 development_dependencies:
   kino-mp4:
-    github: kino-cr/kino-mp4
+    github: kino-player/kino-mp4
     branch: main
